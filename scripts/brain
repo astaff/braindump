@@ -1,0 +1,378 @@
+#!/bin/bash
+# Brain - Knowledge extraction from voice transcripts using Ollama
+# Uses local Qwen3 models for summarization, Q&A, and knowledge extraction
+
+set -e
+
+# Configuration
+TRANSCRIPTS_DIR="${BRAINDUMP_DIR:-$HOME/braindump/transcripts}"
+OLLAMA_MODEL="${OLLAMA_MODEL:-qwen3:8b}"
+OLLAMA_HOST="${OLLAMA_HOST:-http://localhost:11434}"
+
+# Colors
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+BLUE='\033[0;34m'
+CYAN='\033[0;36m'
+BOLD='\033[1m'
+NC='\033[0m'
+
+log() { echo -e "${GREEN}[brain]${NC} $1"; }
+warn() { echo -e "${YELLOW}[brain]${NC} $1"; }
+error() { echo -e "${RED}[brain]${NC} $1" >&2; }
+
+# Check Ollama is running
+check_ollama() {
+    if ! curl -s "$OLLAMA_HOST/api/tags" &>/dev/null; then
+        error "Ollama not running. Start with: ollama serve"
+        exit 1
+    fi
+}
+
+# Load all transcripts as context
+load_transcripts() {
+    local context=""
+    local count=0
+
+    if [ ! -d "$TRANSCRIPTS_DIR" ]; then
+        warn "Transcripts directory not found: $TRANSCRIPTS_DIR"
+        return
+    fi
+
+    for file in "$TRANSCRIPTS_DIR"/*.md; do
+        [ -f "$file" ] || continue
+        # Skip obsidian config files
+        [[ "$file" == *".obsidian"* ]] && continue
+
+        local filename=$(basename "$file" .md)
+        local content=$(cat "$file")
+        context+="
+---
+FILE: $filename
+$content
+---
+"
+        ((count++))
+    done
+
+    log "Loaded $count transcripts"
+    echo "$context"
+}
+
+# Query Ollama with context
+query_ollama() {
+    local prompt="$1"
+    local context="$2"
+    local system_prompt="$3"
+    local nothink="${4:-false}"
+
+    local full_prompt=""
+    if [ -n "$context" ]; then
+        full_prompt="$context
+
+---
+USER QUESTION: $prompt"
+    else
+        full_prompt="$prompt"
+    fi
+
+    # Add /nothink flag for shorter responses
+    if [ "$nothink" = "true" ]; then
+        full_prompt="/nothink $full_prompt"
+    fi
+
+    local payload=$(jq -n \
+        --arg model "$OLLAMA_MODEL" \
+        --arg prompt "$full_prompt" \
+        --arg system "$system_prompt" \
+        '{
+            model: $model,
+            prompt: $prompt,
+            system: $system,
+            stream: false,
+            options: {
+                temperature: 0.7,
+                num_predict: 2048
+            }
+        }')
+
+    local response=$(curl -s "$OLLAMA_HOST/api/generate" \
+        -H "Content-Type: application/json" \
+        -d "$payload")
+
+    echo "$response" | jq -r '.response // "Error: No response"'
+}
+
+# Summarize all transcripts
+cmd_summarize() {
+    log "Summarizing all transcripts..."
+    check_ollama
+
+    local context=$(load_transcripts)
+
+    if [ -z "$context" ]; then
+        error "No transcripts found"
+        exit 1
+    fi
+
+    local system="You are an assistant that summarizes voice note transcripts. Be concise and extract key information."
+    local prompt="Please provide a comprehensive summary of all my voice notes. Include:
+1. Main topics discussed
+2. Key points and insights
+3. Any action items or TODOs mentioned
+4. Notable quotes or ideas
+
+Format the output as clean markdown."
+
+    echo ""
+    query_ollama "$prompt" "$context" "$system" "true"
+}
+
+# Extract knowledge/insights
+cmd_extract() {
+    local topic="${1:-}"
+    log "Extracting knowledge..."
+    check_ollama
+
+    local context=$(load_transcripts)
+
+    if [ -z "$context" ]; then
+        error "No transcripts found"
+        exit 1
+    fi
+
+    local system="You are a knowledge extraction assistant. Identify patterns, insights, and valuable information from voice notes."
+    local prompt=""
+
+    if [ -n "$topic" ]; then
+        prompt="Extract all knowledge and insights related to '$topic' from my voice notes. Include relevant quotes and context."
+    else
+        prompt="Analyze my voice notes and extract:
+1. Key themes and patterns
+2. Ideas worth developing further
+3. Questions or problems mentioned
+4. Connections between different notes
+5. Actionable insights
+
+Format as structured markdown with headers."
+    fi
+
+    echo ""
+    query_ollama "$prompt" "$context" "$system" "true"
+}
+
+# Search transcripts for specific content
+cmd_search() {
+    local query="$1"
+
+    if [ -z "$query" ]; then
+        error "Usage: brain search <query>"
+        exit 1
+    fi
+
+    log "Searching for: $query"
+    check_ollama
+
+    local context=$(load_transcripts)
+
+    local system="You are a search assistant. Find and present relevant information from voice notes."
+    local prompt="Search through my voice notes and find all mentions or discussions related to: '$query'
+
+For each match:
+- Quote the relevant portion
+- Note which recording it's from
+- Provide brief context"
+
+    echo ""
+    query_ollama "$prompt" "$context" "$system" "true"
+}
+
+# Interactive chat with transcript context
+cmd_chat() {
+    log "Starting interactive chat (type 'exit' to quit)"
+    log "Model: $OLLAMA_MODEL"
+    check_ollama
+
+    local context=$(load_transcripts)
+    local system="You are a helpful assistant with access to the user's voice note transcripts. Answer questions about their notes, help them find information, and provide insights based on the content."
+
+    echo -e "\n${CYAN}Chat with your transcripts. Commands:${NC}"
+    echo -e "  ${BOLD}/summarize${NC}  - Summarize all notes"
+    echo -e "  ${BOLD}/extract${NC}    - Extract knowledge"
+    echo -e "  ${BOLD}/think${NC}      - Enable thinking mode (longer, detailed)"
+    echo -e "  ${BOLD}/nothink${NC}    - Disable thinking mode (faster)"
+    echo -e "  ${BOLD}/reload${NC}     - Reload transcripts"
+    echo -e "  ${BOLD}exit${NC}        - Quit\n"
+
+    local nothink="true"  # Default to fast mode
+
+    while true; do
+        echo -ne "${BLUE}you>${NC} "
+        read -r input
+
+        [ -z "$input" ] && continue
+
+        case "$input" in
+            exit|quit|q)
+                log "Goodbye!"
+                break
+                ;;
+            /summarize)
+                cmd_summarize
+                continue
+                ;;
+            /extract|/extract\ *)
+                local topic="${input#/extract }"
+                [ "$topic" = "/extract" ] && topic=""
+                cmd_extract "$topic"
+                continue
+                ;;
+            /think)
+                nothink="false"
+                log "Thinking mode enabled (longer responses)"
+                continue
+                ;;
+            /nothink)
+                nothink="true"
+                log "Thinking mode disabled (faster responses)"
+                continue
+                ;;
+            /reload)
+                context=$(load_transcripts)
+                continue
+                ;;
+            /help)
+                echo -e "${CYAN}Commands:${NC} /summarize, /extract [topic], /think, /nothink, /reload, exit"
+                continue
+                ;;
+        esac
+
+        echo -e "${GREEN}brain>${NC}"
+        query_ollama "$input" "$context" "$system" "$nothink"
+        echo ""
+    done
+}
+
+# Ask a single question
+cmd_ask() {
+    local question="$*"
+
+    if [ -z "$question" ]; then
+        error "Usage: brain ask <question>"
+        exit 1
+    fi
+
+    check_ollama
+    local context=$(load_transcripts)
+    local system="You are a helpful assistant with access to the user's voice note transcripts. Answer questions concisely based on the content."
+
+    query_ollama "$question" "$context" "$system" "true"
+}
+
+# List transcripts
+cmd_list() {
+    log "Transcripts in $TRANSCRIPTS_DIR:"
+    echo ""
+
+    if [ ! -d "$TRANSCRIPTS_DIR" ]; then
+        warn "Directory not found"
+        exit 1
+    fi
+
+    for file in "$TRANSCRIPTS_DIR"/*.md; do
+        [ -f "$file" ] || continue
+        [[ "$file" == *".obsidian"* ]] && continue
+
+        local filename=$(basename "$file")
+        local lines=$(wc -l < "$file" | tr -d ' ')
+        local preview=$(grep -v '^#\|^-\|^\*\|^$' "$file" | head -1 | cut -c1-60)
+
+        echo -e "  ${BOLD}$filename${NC} (${lines} lines)"
+        [ -n "$preview" ] && echo -e "    ${CYAN}$preview...${NC}"
+    done
+}
+
+# Show help
+show_help() {
+    cat << 'EOF'
+Brain - Knowledge extraction from voice transcripts
+
+Usage: brain <command> [args]
+
+Commands:
+    chat              Interactive chat with your transcripts
+    ask <question>    Ask a single question about your notes
+    summarize         Summarize all transcripts
+    extract [topic]   Extract knowledge and insights
+    search <query>    Search for specific content
+    list              List all transcripts
+
+Options:
+    -m, --model       Ollama model to use (default: qwen3:8b)
+    -h, --help        Show this help
+
+Environment:
+    BRAINDUMP_DIR     Transcripts directory (default: ~/braindump/transcripts)
+    OLLAMA_MODEL      Model name (default: qwen3:8b)
+    OLLAMA_HOST       Ollama API host (default: http://localhost:11434)
+
+Examples:
+    brain chat                    # Start interactive chat
+    brain ask "What did I discuss yesterday?"
+    brain summarize               # Get summary of all notes
+    brain extract "project ideas" # Extract info about a topic
+    brain search "meeting"        # Find mentions of meetings
+
+EOF
+}
+
+# Parse arguments
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        -m|--model)
+            OLLAMA_MODEL="$2"
+            shift 2
+            ;;
+        -h|--help)
+            show_help
+            exit 0
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+# Main command dispatch
+case "${1:-chat}" in
+    chat)
+        cmd_chat
+        ;;
+    ask)
+        shift
+        cmd_ask "$@"
+        ;;
+    summarize|summary)
+        cmd_summarize
+        ;;
+    extract)
+        shift
+        cmd_extract "$@"
+        ;;
+    search|find)
+        shift
+        cmd_search "$@"
+        ;;
+    list|ls)
+        cmd_list
+        ;;
+    help|--help|-h)
+        show_help
+        ;;
+    *)
+        error "Unknown command: $1"
+        show_help
+        exit 1
+        ;;
+esac
