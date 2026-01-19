@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.VoiceRecorder" parent="Theme.AppCompat.NoActionBar">
+        <item name="android:windowBackground">#1a1a1a</item>
+        <item name="android:colorPrimary">#D32F2F</item>
+        <item name="android:colorPrimaryDark">#B71C1C</item>
+        <item name="android:colorAccent">#FF5252</item>
+    </style>
+</resources>
